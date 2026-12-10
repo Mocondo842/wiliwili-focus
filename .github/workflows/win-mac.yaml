@@ -87,6 +87,7 @@ jobs:
           cache: false
           release: ${{ contains(matrix.sys, 'arm64') }}
           install: >-
+            unzip
             mingw-w64-${{ matrix.env }}-ninja
             mingw-w64-${{ matrix.env }}-pkgconf
             mingw-w64-${{ matrix.env }}-cc
@@ -159,7 +160,12 @@ jobs:
 
       - name: Build
         run: |
+          EXTRA_CMAKE_FLAGS=()
+          if [ "${{ matrix.sys }}" = "clangarm64" ]; then
+            EXTRA_CMAKE_FLAGS+=("-DCMAKE_CXX_FLAGS=-include exception")
+          fi
           cmake -B build -G Ninja ${{ matrix.cmake }} \
+            "${EXTRA_CMAKE_FLAGS[@]}" \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DPLATFORM_DESKTOP=ON \
             -DWIN32_TERMINAL=OFF \
@@ -187,7 +193,7 @@ jobs:
   build-macos:
     name: macos-${{ matrix.name }}
     needs: [ version ]
-    runs-on: macos-14
+    runs-on: macos-15
     strategy:
       fail-fast: false
       matrix:
