@@ -19,6 +19,16 @@ on:
         description: 'Disable unity build'
         required: false
         default: 'false'
+  push:
+    branches: [ focus ]
+    paths:
+      - '.github/workflows/win-mac.yaml'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'wiliwili/**'
+      - 'resources/**'
+      - 'scripts/build_mac.sh'
+      - 'scripts/mac/**'
 
 permissions:
   contents: read
@@ -188,14 +198,14 @@ jobs:
           - { arch: Universal, name: Universal }
     steps:
       - name: Checkout
-        if: matrix.arch != 'Universal' || ( matrix.arch == 'Universal' && github.event.inputs.universal_macos == 'true')
+        if: matrix.arch != 'Universal' || github.event_name == 'push' || github.event.inputs.universal_macos == 'true'
         uses: actions/checkout@v6
         with:
           submodules: recursive
           fetch-depth: 0
 
       - name: Install deps
-        if: matrix.arch != 'Universal' || ( matrix.arch == 'Universal' && github.event.inputs.universal_macos == 'true')
+        if: matrix.arch != 'Universal' || github.event_name == 'push' || github.event.inputs.universal_macos == 'true'
         run: |
           brew install create-dmg dylibbundler
           brew tap xfangfang/wiliwili
@@ -203,13 +213,13 @@ jobs:
           brew install -v mpv-wiliwili
 
       - name: Update gamepad mappings
-        if: matrix.arch != 'Universal' || ( matrix.arch == 'Universal' && github.event.inputs.universal_macos == 'true')
+        if: matrix.arch != 'Universal' || github.event_name == 'push' || github.event.inputs.universal_macos == 'true'
         run: |
           BRLS_GLFW="library/borealis/library/lib/extern/glfw"
           cmake -P ${BRLS_GLFW}/CMake/GenerateMappings.cmake ${BRLS_GLFW}/src/mappings.h.in ${BRLS_GLFW}/src/mappings.h
 
       - name: Build
-        if: matrix.arch != 'Universal' || ( matrix.arch == 'Universal' && github.event.inputs.universal_macos == 'true')
+        if: matrix.arch != 'Universal' || github.event_name == 'push' || github.event.inputs.universal_macos == 'true'
         run: |
           cmake -B build \
             -DPLATFORM_DESKTOP=ON \
@@ -221,13 +231,13 @@ jobs:
           make -C build wiliwili.app -j$(sysctl -n hw.ncpu)
 
       - name: Name
-        if: matrix.arch != 'Universal' || ( matrix.arch == 'Universal' && github.event.inputs.universal_macos == 'true')
+        if: matrix.arch != 'Universal' || github.event_name == 'push' || github.event.inputs.universal_macos == 'true'
         id: name
         run: |
           echo "DMG=${{ needs.version.outputs.DIST_DMG_PREFIX }}-${{ matrix.name }}-${{ needs.version.outputs.version }}" >> "$GITHUB_OUTPUT"
 
       - name: Bundle
-        if: matrix.arch != 'Universal' || ( matrix.arch == 'Universal' && github.event.inputs.universal_macos == 'true')
+        if: matrix.arch != 'Universal' || github.event_name == 'push' || github.event.inputs.universal_macos == 'true'
         run: |
           mkdir -p dist
           mv build/wiliwili.app dist/
@@ -239,7 +249,7 @@ jobs:
             --volname "wiliwili (${{ needs.version.outputs.version }})" "${{ steps.name.outputs.DMG }}.dmg" "dist/"
 
       - name: Upload dist
-        if: matrix.arch != 'Universal' || ( matrix.arch == 'Universal' && github.event.inputs.universal_macos == 'true')
+        if: matrix.arch != 'Universal' || github.event_name == 'push' || github.event.inputs.universal_macos == 'true'
         uses: actions/upload-artifact@v6
         with:
           name: ${{ steps.name.outputs.DMG }}
@@ -248,7 +258,7 @@ jobs:
 
   release:
     name: 发到 Release
-    if: github.event.inputs.release == 'true' && !cancelled()
+    if: success() && (github.event_name == 'push' || github.event.inputs.release == 'true')
     needs: [ version, build-win, build-macos ]
     runs-on: ubuntu-24.04
     permissions:
