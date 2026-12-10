@@ -1,0 +1,332 @@
+name: Windows & macOS
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '发布版本号；留空则自动生成 <CMakeLists 版本>f（如 1.6.0f）'
+        required: false
+        default: ''
+      release:
+        description: '是否创建/更新 GitHub Release'
+        required: false
+        default: 'true'
+      universal_macos:
+        description: '是否构建 macOS Universal（arm64 + x86_64）'
+        required: false
+        default: 'true'
+      disable_unity_build:
+        description: 'Disable unity build'
+        required: false
+        default: 'false'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: win-mac-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  version:
+    name: 版本号
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.info.outputs.version }}
+      DIST_EXE: ${{ steps.info.outputs.DIST_EXE }}
+      DIST_DMG_PREFIX: ${{ steps.info.outputs.DIST_DMG_PREFIX }}
+    steps:
+      - uses: actions/checkout@v6
+      - id: info
+        run: |
+          set -euo pipefail
+          INPUT='${{ github.event.inputs.version }}'
+          if [ -n "$INPUT" ]; then
+            VERSION="$INPUT"
+          else
+            APP="$(sed -n 's/^set(VERSION_MAJOR "\(.*\)")/\1/p' CMakeLists.txt).$(sed -n 's/^set(VERSION_MINOR "\(.*\)")/\1/p' CMakeLists.txt).$(sed -n 's/^set(VERSION_REVISION "\(.*\)")/\1/p' CMakeLists.txt)"
+            VERSION="${APP}f"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "DIST_EXE=wiliwili-Windows-${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "DIST_DMG_PREFIX=wiliwili-macOS" >> "$GITHUB_OUTPUT"
+          echo "版本号：${VERSION}"
+
+  build-win:
+    name: win-${{ matrix.arch }}-${{ matrix.driver }}
+    needs: [ version ]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, sys: mingw64, env: x86_64, driver: gl }
+          - { arch: x86_64, sys: mingw64, env: x86_64, driver: d3d, cmake: "-DUSE_D3D11=ON" }
+          - { arch: x86, sys: mingw32, env: i686, driver: gl, cmake: "-DUSE_GL2=ON" }
+          - { arch: x86, sys: mingw32, env: i686, driver: d3d, cmake: "-DUSE_D3D11=ON" }
+          - { arch: arm64, sys: clangarm64, env: clang-aarch64, driver: d3d, cmake: "-DUSE_D3D11=ON" }
+    runs-on: ${{ contains(matrix.sys, 'arm64') && 'windows-11-arm' || 'windows-latest' }}
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: msys2/setup-msys2@v2
+        id: msys2
+        with:
+          msystem: ${{ matrix.sys }}
+          path-type: inherit
+          cache: false
+          release: ${{ contains(matrix.sys, 'arm64') }}
+          install: >-
+            mingw-w64-${{ matrix.env }}-ninja
+            mingw-w64-${{ matrix.env }}-pkgconf
+            mingw-w64-${{ matrix.env }}-cc
+
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Install dependency
+        run: |
+          curl -LO https://github.com/xfangfang/wiliwili/releases/download/v0.1.0/${MINGW_PACKAGE_PREFIX}-mpv-0.40.0-2-any.pkg.tar.zst
+          pacman -U --noconfirm *.pkg.tar.zst
+
+          curl -sLO https://github.com/rainers/cv2pdb/releases/download/v0.54/cv2pdb-0.54.zip
+          unzip cv2pdb-0.54.zip cv2pdb64.exe -d /usr/bin
+
+      - if: matrix.sys == 'mingw32'
+        name: Config Editbin
+        shell: powershell
+        run: |
+          $vcvarsall_path = vswhere.exe -latest -products * -find "VC\Auxiliary\Build\vcvarsall.bat"
+          $cc1_path = Get-ChildItem -Path "${{ steps.msys2.outputs.msys2-location }}\mingw32\lib\gcc" -Filter cc1plus.exe -Recurse -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }
+          cmd.exe /c "call ""$vcvarsall_path"" x86_amd64 && editbin /LARGEADDRESSAWARE $cc1_path"
+
+      - name: Update gamepad db
+        run: |
+          BRLS_GLFW=library/borealis/library/lib/extern/glfw
+          cmake -P ${BRLS_GLFW}/CMake/GenerateMappings.cmake ${BRLS_GLFW}/src/mappings.h.in ${BRLS_GLFW}/src/mappings.h
+
+      - name: Build dependency
+        run: |
+          curl -sL https://github.com/webmproject/libwebp/archive/v1.6.0.tar.gz | tar zxf - -C /tmp
+          cmake -B build-libwebp -S /tmp/libwebp-1.6.0 -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=${MINGW_PREFIX} \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DWEBP_BUILD_ANIM_UTILS=OFF \
+            -DWEBP_BUILD_CWEBP=OFF \
+            -DWEBP_BUILD_DWEBP=OFF \
+            -DWEBP_BUILD_GIF2WEBP=OFF \
+            -DWEBP_BUILD_IMG2WEBP=OFF \
+            -DWEBP_BUILD_VWEBP=OFF \
+            -DWEBP_BUILD_WEBPINFO=OFF \
+            -DWEBP_BUILD_WEBPMUX=OFF \
+            -DWEBP_BUILD_LIBWEBPMUX=OFF \
+            -DWEBP_BUILD_EXTRAS=OFF
+          cmake --build build-libwebp
+          cmake --install build-libwebp
+
+          curl -sL https://curl.se/download/curl-8.7.1.tar.xz | tar Jxf - -C /tmp
+          cmake -B build-curl -S /tmp/curl-8.7.1 -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=${MINGW_PREFIX} \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DHTTP_ONLY=ON \
+            -DCURL_USE_SCHANNEL=ON \
+            -DCURL_DISABLE_PROGRESS_METER=ON \
+            -DBUILD_CURL_EXE=OFF \
+            -DBUILD_TESTING=OFF \
+            -DBUILD_LIBCURL_DOCS=OFF \
+            -DUSE_LIBIDN2=OFF \
+            -DUSE_WIN32_IDN=ON \
+            -DCURL_USE_LIBSSH2=OFF \
+            -DCURL_USE_LIBPSL=OFF \
+            -DZLIB_USE_STATIC_LIBS=ON
+          cmake --build build-curl
+          cmake --install build-curl
+
+      - name: Build
+        run: |
+          cmake -B build -G Ninja ${{ matrix.cmake }} \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DPLATFORM_DESKTOP=ON \
+            -DWIN32_TERMINAL=OFF \
+            -DUSE_SYSTEM_CURL=ON \
+            -DUSE_LIBROMFS=ON \
+            -DBRLS_UNITY_BUILD=${{ github.event.inputs.disable_unity_build == 'true' && 'OFF' || 'ON' }} \
+            -DCMAKE_UNITY_BUILD_BATCH_SIZE=20 \
+            -DZLIB_USE_STATIC_LIBS=ON \
+            -DMPV_BUNDLE_DLL=${MINGW_PREFIX}/bin/libmpv-2.dll \
+            -DVERSION_BUILD=${{ github.run_number }}
+          cmake --build build
+          cv2pdb64 build/wiliwili.exe
+          cp -a README.md build
+
+      - name: Upload dist
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ needs.version.outputs.DIST_EXE }}-${{ matrix.driver }}-${{ matrix.arch }}
+          path: |
+            build/wiliwili.exe
+            build/wiliwili.pdb
+            build/README.md
+          if-no-files-found: error
+
+  build-macos:
+    name: macos-${{ matrix.name }}
+    needs: [ version ]
+    runs-on: macos-14
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: IntelChip, name: IntelChip }
+          - { arch: IntelChip_Old, name: IntelChip_10.11 }
+          - { arch: AppleSilicon, name: AppleSilicon }
+          - { arch: Universal, name: Universal }
+    steps:
+      - name: Checkout
+        if: matrix.arch != 'Universal' || ( matrix.arch == 'Universal' && github.event.inputs.universal_macos == 'true')
+        uses: actions/checkout@v6
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Install deps
+        if: matrix.arch != 'Universal' || ( matrix.arch == 'Universal' && github.event.inputs.universal_macos == 'true')
+        run: |
+          brew install create-dmg dylibbundler
+          brew tap xfangfang/wiliwili
+          brew trust xfangfang/wiliwili
+          brew install -v mpv-wiliwili
+
+      - name: Update gamepad mappings
+        if: matrix.arch != 'Universal' || ( matrix.arch == 'Universal' && github.event.inputs.universal_macos == 'true')
+        run: |
+          BRLS_GLFW="library/borealis/library/lib/extern/glfw"
+          cmake -P ${BRLS_GLFW}/CMake/GenerateMappings.cmake ${BRLS_GLFW}/src/mappings.h.in ${BRLS_GLFW}/src/mappings.h
+
+      - name: Build
+        if: matrix.arch != 'Universal' || ( matrix.arch == 'Universal' && github.event.inputs.universal_macos == 'true')
+        run: |
+          cmake -B build \
+            -DPLATFORM_DESKTOP=ON \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DMAC_${{ matrix.arch }}=ON \
+            -DMAC_DOWNLOAD_DYLIB=ON \
+            -DBRLS_UNITY_BUILD=${{ github.event.inputs.disable_unity_build == 'true' && 'OFF' || 'ON' }} \
+            -DCMAKE_UNITY_BUILD_BATCH_SIZE=16
+          make -C build wiliwili.app -j$(sysctl -n hw.ncpu)
+
+      - name: Name
+        if: matrix.arch != 'Universal' || ( matrix.arch == 'Universal' && github.event.inputs.universal_macos == 'true')
+        id: name
+        run: |
+          echo "DMG=${{ needs.version.outputs.DIST_DMG_PREFIX }}-${{ matrix.name }}-${{ needs.version.outputs.version }}" >> "$GITHUB_OUTPUT"
+
+      - name: Bundle
+        if: matrix.arch != 'Universal' || ( matrix.arch == 'Universal' && github.event.inputs.universal_macos == 'true')
+        run: |
+          mkdir -p dist
+          mv build/wiliwili.app dist/
+          cp ./scripts/mac/readme.txt dist/readme.txt
+          create-dmg --window-pos 200 120 --window-size 800 400 \
+            --icon-size 100 --icon "wiliwili.app" 200 190 \
+            --icon "readme.txt" 400 100 --hide-extension "wiliwili.app" \
+            --app-drop-link 600 185 --volicon ./scripts/mac/dmg.icns \
+            --volname "wiliwili (${{ needs.version.outputs.version }})" "${{ steps.name.outputs.DMG }}.dmg" "dist/"
+
+      - name: Upload dist
+        if: matrix.arch != 'Universal' || ( matrix.arch == 'Universal' && github.event.inputs.universal_macos == 'true')
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ steps.name.outputs.DMG }}
+          path: "${{ steps.name.outputs.DMG }}.dmg"
+          if-no-files-found: error
+
+  release:
+    name: 发到 Release
+    if: github.event.inputs.release == 'true' && !cancelled()
+    needs: [ version, build-win, build-macos ]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v6
+        with:
+          path: artifacts
+
+      - name: Package assets
+        run: |
+          set -euo pipefail
+          V='${{ needs.version.outputs.version }}'
+          mkdir -p release-assets
+
+          pack_win() {
+            local src="artifacts/wiliwili-Windows-${V}-$1"
+            local out="wiliwili-Windows-${V}-$2"
+            if [ -d "$src" ]; then
+              mv "$src" "artifacts/$out"
+              (cd artifacts && zip -r -9 "../release-assets/${out}.zip" "$out")
+            else
+              echo "::error::Missing Windows artifact: $src"
+              exit 1
+            fi
+          }
+
+          pack_win "d3d-x86_64" "x86_64"
+          pack_win "gl-x86_64"  "x86_64-OldGPU"
+          pack_win "d3d-x86"    "x86"
+          pack_win "gl-x86"     "x86-OldGPU"
+          pack_win "d3d-arm64"  "arm64"
+
+          find artifacts -maxdepth 2 -name '*.dmg' -exec cp -v {} release-assets/ \;
+
+          if [ -z "$(ls -A release-assets)" ]; then
+            echo "::error::No release assets found"
+            exit 1
+          fi
+
+          (cd release-assets && sha256sum ./* | tee SHA256SUMS)
+          ls -lh release-assets
+
+      - name: Create or update Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          V='${{ needs.version.outputs.version }}'
+          TAG="$V"
+
+          cat > notes.md <<EOF
+          wiliwili「去推荐化」分支（focus）的 Windows 与 macOS 桌面版构建，由 GitHub Actions 自动产出。
+
+          - 版本：$V
+          - 提交：${{ github.sha }}
+          - 构建记录：${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+          附件包含 Windows (x86_64 / x86 / arm64，含 OldGPU OpenGL 版) 与 macOS (AppleSilicon / IntelChip / IntelChip_10.11 / Universal) 构建产物及 SHA256SUMS。
+          EOF
+
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            echo "release 已存在，覆盖附件"
+            gh release upload "$TAG" release-assets/* --repo "$REPO" --clobber
+          else
+            echo "release 不存在，创建"
+            gh release create "$TAG" release-assets/* \
+              --repo "$REPO" \
+              --target '${{ github.sha }}' \
+              --title "wiliwili $V" \
+              --notes-file notes.md \
+              --prerelease
+          fi
+
+          echo "下载页：${{ github.server_url }}/$REPO/releases/tag/$TAG"
